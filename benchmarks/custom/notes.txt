@@ -1,0 +1,5 @@
+- currently there is no reasoning about more complicated use-def chains
+- step size is ignored and an overapproximation happens with step size 1
+
+- express each loop as a recursive pure function over its iteration variables and compute what bounds hold for the range/image (fixed point computation)
+- maybe tracking multiple variables could
