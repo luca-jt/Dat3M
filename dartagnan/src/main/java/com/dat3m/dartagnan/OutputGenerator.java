@@ -7,6 +7,7 @@ import com.dat3m.dartagnan.expression.ExpressionPrinter;
 import com.dat3m.dartagnan.expression.booleans.BoolLiteral;
 import com.dat3m.dartagnan.metadata.SourceLocation.SourcePath;
 import com.dat3m.dartagnan.expression.integers.IntLiteral;
+import com.dat3m.dartagnan.expression.type.IntegerType;
 import com.dat3m.dartagnan.expression.utils.IntegerHelper;
 import com.dat3m.dartagnan.program.Program;
 import com.dat3m.dartagnan.program.Register;
@@ -15,8 +16,10 @@ import com.dat3m.dartagnan.program.event.Event;
 import com.dat3m.dartagnan.program.event.Tag;
 import com.dat3m.dartagnan.program.event.core.Assert;
 import com.dat3m.dartagnan.program.event.core.CondJump;
+import com.dat3m.dartagnan.program.event.core.annotations.LoopEntryProbe;
 import com.dat3m.dartagnan.program.memory.MemoryObject;
 import com.dat3m.dartagnan.program.processing.LoopUnrolling;
+import com.dat3m.dartagnan.program.processing.ScalarEvolution;
 import com.dat3m.dartagnan.task.enumeration.EnumerationResult;
 import com.dat3m.dartagnan.task.enumeration.EnumerationStatus;
 import com.dat3m.dartagnan.task.enumeration.EnumerationTask;
@@ -327,7 +330,7 @@ public class OutputGenerator {
                         .append("\n");
             }
             try {
-                increaseBoundAndDump(reachedBounds, task.getConfig());
+                increaseBoundAndDump(reachedBounds, computeRequiredBounds(execution), task.getConfig());
             } catch (IOException e) {
                 logger.warn("Failed to save bounds file: {}", e.getLocalizedMessage());
             }
@@ -381,7 +384,26 @@ public class OutputGenerator {
                 : Utils.getNameWithoutExtension(programSource);
     }
 
-    private static void increaseBoundAndDump(List<Event> boundEvents, Configuration config) throws IOException {
+
+    /// Computes, per persistent loop id, the bound that the loop entries of the witness require. Loop entries whose count cannot be computed are ignored.
+    private static Map<Integer, Integer> computeRequiredBounds(Execution execution) {
+        final Map<Integer, Integer> requiredBounds = new HashMap<>();
+        for (LoopEntryProbe probe : execution.getEvents(LoopEntryProbe.class)) { // only executed events
+            final Map<Register, ScalarEvolution.ValueRange> entryValues = new HashMap<>();
+            probe.getInputValues().forEach((input, value) -> {
+                if (execution.evaluateAt(value, probe).orElse(null) instanceof IntLiteral literal) {
+                    entryValues.put(input, ScalarEvolution.ValueRange.point(literal.getValue(), (IntegerType) input.getType()));
+                }
+            });
+            final BigInteger count = probe.getCounter().getBackJumpCount(entryValues).ub();
+            if (count != null && count.compareTo(BigInteger.valueOf(Integer.MAX_VALUE - 1)) < 0) {
+                requiredBounds.merge(probe.getLoopId(), count.intValue() + 1, Math::max);
+            }
+        }
+        return requiredBounds;
+    }
+
+    private static void increaseBoundAndDump(List<Event> boundEvents, Map<Integer, Integer> requiredBounds, Configuration config) throws IOException {
         if(!config.hasProperty(BOUNDS_SAVE_PATH)) {
             return;
         }
@@ -400,7 +422,8 @@ public class OutputGenerator {
             final CondJump loopJump = (CondJump) e;
             final int loopId = LoopUnrolling.getPersistentLoopId(loopJump);
             final int bound = LoopUnrolling.getUnrollingBoundAnnotation(loopJump);
-            loopId2UpdatedBound.put(loopId, bound + 1);
+            final int updatedBound = Math.max(bound + 1, requiredBounds.getOrDefault(loopId, 0)); // without a required bound from the witness, we increase by one
+            loopId2UpdatedBound.merge(loopId, updatedBound, Math::max);
         }
 
         // Write new entries

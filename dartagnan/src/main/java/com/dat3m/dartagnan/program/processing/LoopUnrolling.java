@@ -11,6 +11,7 @@ import com.dat3m.dartagnan.program.event.core.CondJump;
 import com.dat3m.dartagnan.program.event.core.ControlBarrier;
 import com.dat3m.dartagnan.program.event.core.Label;
 import com.dat3m.dartagnan.program.event.core.annotations.LoopBound;
+import com.dat3m.dartagnan.program.event.core.annotations.LoopEntryProbe;
 
 import com.google.common.base.Preconditions;
 import org.apache.commons.csv.CSVFormat;
@@ -124,13 +125,14 @@ public class LoopUnrolling implements ProgramProcessor {
         if (!func.hasBody()) {
             return;
         }
-        final Map<CondJump, Integer> loopBoundsMap = computeLoopBoundsMap(func, defaultBound);
+        final Map<CondJump, LoopBound> loopAnnotations = new HashMap<>();
+        final Map<CondJump, Integer> loopBoundsMap = computeLoopBoundsMap(func, defaultBound, loopAnnotations);
         func.getEvents(CondJump.class).stream()
                 .filter(loopBoundsMap::containsKey)
-                .forEach(j -> unrollLoop(j, loopBoundsMap.get(j)));
+                .forEach(j -> unrollLoop(j, loopBoundsMap.get(j), loopAnnotations.get(j)));
     }
 
-    private Map<CondJump, Integer> computeLoopBoundsMap(Function func, int defaultBound) {
+    private Map<CondJump, Integer> computeLoopBoundsMap(Function func, int defaultBound, Map<CondJump, LoopBound> loopAnnotations) {
         LoopBound curBoundAnnotation = null;
         final Map<CondJump, Integer> loopBoundsMap = new HashMap<>();
         for (Event event : func.getEvents()) {
@@ -149,9 +151,14 @@ public class LoopUnrolling implements ProgramProcessor {
 
                     if (isLoop) {
                         // Bound annotation > Spin loop tag > default bound
-                        final int bound = curBoundAnnotation != null ? curBoundAnnotation.getConstantBound()
-                                : label.hasTag(Tag.SPINLOOP) ? 1 : defaultBound;
+                        final int bound = curBoundAnnotation == null ? (label.hasTag(Tag.SPINLOOP) ? 1 : defaultBound)
+                                : curBoundAnnotation.isSoft() ? Math.max(curBoundAnnotation.getConstantBound(), defaultBound) // soft bounds get overwritten by larger defaults
+                                : curBoundAnnotation.getConstantBound();
+
                         loopBoundsMap.put(backjump.get(), bound);
+                        if (curBoundAnnotation != null) {
+                            loopAnnotations.put(backjump.get(), curBoundAnnotation);
+                        }
                         curBoundAnnotation = null;
                     }
                 }
@@ -170,8 +177,14 @@ public class LoopUnrolling implements ProgramProcessor {
         return loopBoundsMap;
     }
 
-    private void unrollLoop(CondJump loopBackJump, int bound) {
+    private void unrollLoop(CondJump loopBackJump, int bound, LoopBound annotation) {
         final Label loopBegin = loopBackJump.getLabel();
+
+        // The probe reads the counter input values at loop entry.
+        Label firstIteration = loopBegin;
+        final LoopEntryProbe probe = annotation == null || annotation.getCounter() == null ? null
+                : EventFactory.newLoopEntryProbe(getPersistentLoopId(loopBackJump), annotation.getCounter());
+
         final String loopName = loopBegin.getName();
         Preconditions.checkArgument(bound >= 1, "Positive unrolling bound expected.");
         Preconditions.checkArgument(IRHelper.isBackJump(loopBackJump),
@@ -218,8 +231,12 @@ public class LoopUnrolling implements ProgramProcessor {
                 final Label loopBeginCopy = ((Label)copyCtx.get(loopBegin));
                 loopBeginCopy.setName(loopId);
                 loopBeginCopy.addTags(Tag.NOOPT);
+
+                if (iterCounter == 1) firstIteration = loopBeginCopy;
             }
         }
+
+        if (probe != null) firstIteration.insertAfter(probe);
     }
 
     // ------------------------------------------------------------------------

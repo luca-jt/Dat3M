@@ -1,0 +1,4 @@
+- for loops with hi and lo bounds for the number of executions, maybe it is better to only use the lower bound first?
+- ask if it is wanted for computed (lower) bounds to be able to overwrite the explicitly given bounds
+- a pass that computes the possible ranges for globals would be cool and instantly yield a static bound for the svcomp example
+- MemToReg for globals that are only ever used in a single thread

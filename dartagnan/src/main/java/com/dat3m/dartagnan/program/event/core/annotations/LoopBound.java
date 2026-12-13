@@ -7,7 +7,7 @@ import com.dat3m.dartagnan.expression.integers.IntLiteral;
 import com.dat3m.dartagnan.expression.type.IntegerType;
 import com.dat3m.dartagnan.program.Register;
 import com.dat3m.dartagnan.program.event.RegReader;
-import com.dat3m.dartagnan.program.event.core.annotations.CodeAnnotation;
+import com.dat3m.dartagnan.program.processing.ScalarEvolution;
 import com.google.common.base.Preconditions;
 
 import java.util.LinkedHashSet;
@@ -16,9 +16,19 @@ import java.util.Set;
 public class LoopBound extends CodeAnnotation implements RegReader {
 
     private Expression bound;
+    private final boolean isSoft;
+    private final ScalarEvolution.LoopCounter counter;
 
     public Expression getBound() {
         return bound;
+    }
+
+    public boolean isSoft() {
+        return isSoft;
+    }
+
+    public ScalarEvolution.LoopCounter getCounter() {
+        return counter;
     }
 
     public int getConstantBound() {
@@ -30,19 +40,23 @@ public class LoopBound extends CodeAnnotation implements RegReader {
         return bound;
     }
 
-    public LoopBound(Expression bound) {
+    public LoopBound(Expression bound, boolean isSoft, ScalarEvolution.LoopCounter counter) {
         Preconditions.checkArgument(bound.getType() instanceof IntegerType);
         this.bound = bound;
+        this.isSoft = isSoft;
+        this.counter = counter;
     }
 
     protected LoopBound(LoopBound other) {
         super(other);
         this.bound = other.bound;
+        this.isSoft = other.isSoft;
+        this.counter = other.counter;
     }
 
     @Override
     public String defaultString() {
-        return String.format("#__VERIFIER_loop_bound(%s)", bound);
+        return String.format("#__VERIFIER_loop_bound(%s)%s", bound, isSoft ? " [soft]" : "");
     }
 
     @Override

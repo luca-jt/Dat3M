@@ -29,6 +29,7 @@ import com.dat3m.dartagnan.program.event.lang.spirv.*;
 import com.dat3m.dartagnan.program.event.lang.svcomp.*;
 import com.dat3m.dartagnan.program.memory.Memory;
 import com.dat3m.dartagnan.program.memory.MemoryObject;
+import com.dat3m.dartagnan.program.processing.ScalarEvolution;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -257,7 +258,19 @@ public class EventFactory {
     }
 
     public static LoopBound newLoopBound(Expression bound) {
-        return new LoopBound(bound);
+        return newLoopBound(bound, false);
+    }
+
+    public static LoopBound newLoopBound(Expression bound, boolean isSoft) {
+        return newLoopBound(bound, isSoft, null);
+    }
+
+    public static LoopBound newLoopBound(Expression bound, boolean isSoft, ScalarEvolution.LoopCounter counter) {
+        return new LoopBound(bound, isSoft, counter);
+    }
+
+    public static LoopEntryProbe newLoopEntryProbe(int loopId, ScalarEvolution.LoopCounter counter) {
+        return new LoopEntryProbe(loopId, counter);
     }
 
     // ------------------------------------------ RMW events ------------------------------------------
