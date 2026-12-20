@@ -5,10 +5,6 @@
 int loop_1(int n) {
     int acc = 0;
     for (int i = 0; i < n && i < 10; i++) {
-        /*if (i >= n / 2) {
-            acc += 1;
-            break;
-        }*/
         acc += 1;
     }
     return acc;
@@ -53,12 +49,32 @@ int loop_5(int n) {
     return acc;
 }
 
+// maybe overflow
+int loop_6(int n) {
+    int acc = 0;
+    for (int i = __VERIFIER_nondet_int(); i < n; i += 3) {
+        acc += 1;
+    }
+    return acc;
+}
+
+// inequality
+int loop_7(int n) {
+    int acc = 0;
+    for (int i = 0; i != n; i += 3) {
+        acc += 1;
+    }
+    return acc;
+}
+
 int main(void) {
     int n = 20;
     //int result = loop_1(n);
     //int result = loop_2(n);
     //int result = loop_3(n);
     //int result = loop_4(n);
-    int result = loop_5(n);
+    //int result = loop_5(n);
+    //int result = loop_6(n);
+    int result = loop_7(n);
     assert(result <= n);
 }

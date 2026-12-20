@@ -25,7 +25,6 @@ import com.dat3m.dartagnan.program.event.core.CondJump;
 import com.dat3m.dartagnan.program.event.core.Label;
 import com.dat3m.dartagnan.program.event.core.Local;
 import com.dat3m.dartagnan.program.event.core.annotations.LoopBound;
-import com.dat3m.dartagnan.program.event.functions.AbortIf;
 import com.dat3m.dartagnan.program.event.functions.Return;
 import com.dat3m.dartagnan.utils.DominatorTree;
 import org.slf4j.Logger;
@@ -107,7 +106,23 @@ public class ScalarEvolution implements FunctionProcessor {
         return new ScalarEvolution(config);
     }
 
+
     private record LoopInfo(LoopCounter counter, Map<Register, LoopBound> probes) { }
+
+    /// The register values on a path through the iteration and the branch conditions taken on it (`null` if one is unknown).
+    private record SimState(Map<Register, Value> registerValues, List<Condition> pathConditions) {
+
+        private SimState(SimState other) {
+            this(new HashMap<>(other.registerValues), other.pathConditions);
+        }
+
+        private SimState assuming(Condition condition) {
+            final List<Condition> extended = new ArrayList<>(pathConditions);
+            extended.add(condition);
+            return new SimState(registerValues, extended);
+        }
+    }
+
 
     @Override
     public void run(Function function) {
@@ -123,6 +138,7 @@ public class ScalarEvolution implements FunctionProcessor {
         //
         for (var loop : loops) {
             final List<Event> body = loop.iterations().getFirst().computeBody();
+            logger.trace("ScalarEvolution input:\n    {}", body.stream().map(Object::toString).collect(Collectors.joining("\n    ")));
             final Label loopHeader = (Label) body.getFirst();
             if (loopHeader.getPredecessor() instanceof LoopBound) continue; // We do not overwrite existing annotations.
 
@@ -133,26 +149,29 @@ public class ScalarEvolution implements FunctionProcessor {
             //
             // Symbolically execute a single loop iteration.
             //
-            final Map<Label, Map<Register, Value>> incomingBranchStates = new HashMap<>();
+            final Map<Label, SimState> incomingBranchStates = new HashMap<>();
             final Map<CondJump, Condition> continueConditions = new LinkedHashMap<>();
             final Set<Event> knownExits = new HashSet<>(); // exiting jumps whose condition we know
-            boolean leavesOtherwise = false; // the loop can also be left by a return or an abort
+            boolean canLeaveViaReturn = false;
 
             // We update the local state on every modifying instruction and cache it when we could jump to another location.
             // If we reach that location, all states that could have come before are merged.
             // The state only contains known register values. In the beginning every register contains its affine value at the header.
             // The continueConditions store the conditions that have to hold in order for a next loop iteration to run.
 
-            Map<Register, Value> state = body.stream()
-                    .filter(RegReader.class::isInstance).map(RegReader.class::cast)
-                    .flatMap(reader -> reader.getRegisterReads().stream())
-                    .map(Register.Read::register)
-                    .filter(reg -> reg.getType() instanceof IntegerType)
-                    .distinct()
-                    .collect(Collectors.toMap(
-                            reg -> reg,
-                            Affine::of
-                    ));
+            var state = new SimState(
+                    body.stream()
+                        .filter(RegReader.class::isInstance).map(RegReader.class::cast)
+                        .flatMap(reader -> reader.getRegisterReads().stream())
+                        .map(Register.Read::register)
+                        .filter(reg -> reg.getType() instanceof IntegerType)
+                        .distinct()
+                        .collect(Collectors.toMap(
+                                reg -> reg,
+                                Affine::of
+                        )),
+                    List.of()
+            );
 
             for (Event event : body) {
                 if (event instanceof Label label && label != loopHeader) {
@@ -166,22 +185,24 @@ public class ScalarEvolution implements FunctionProcessor {
                                 .map(RegWriter::getResultRegister)
                                 .collect(Collectors.toSet());
 
-                        state.keySet().removeAll(modified_registers);
+                        state.registerValues().keySet().removeAll(modified_registers);
                     }
                 }
                 if (state == null) continue;
 
                 if (event instanceof Local local) {
-                    final var evalResult = evaluator.evaluate(local.getExpr(), state);
-                    if (evalResult != null) { // check for unknown
-                        state.put(local.getResultRegister(), evalResult);
+                    final var evalResult = evaluator.evaluate(local.getExpr(), state.registerValues());
+                    if (evalResult != null) {
+                        state.registerValues().put(local.getResultRegister(), evalResult);
                     } else {
-                        state.remove(local.getResultRegister());
+                        state.registerValues().remove(local.getResultRegister());
                     }
                 } else if (event instanceof CondJump jump) {
                     final boolean isExit = !bodySet.contains(jump.getLabel());
+                    final Condition guard = jump.isGoto() ? null : (evaluator.evaluate(jump.getGuard(), state.registerValues()) instanceof Condition c ? c : null);
+
                     if (!isExit && !IRHelper.isBackJump(jump)) {
-                        incomingBranchStates.merge(jump.getLabel(), new HashMap<>(state), ScalarEvolution::mergeStates);
+                        incomingBranchStates.merge(jump.getLabel(), guard == null ? new SimState(state) : state.assuming(guard), ScalarEvolution::mergeStates);
                     }
 
                     // We check if the jump exits on true or false of its condition, meaning it has the shape:
@@ -192,15 +213,16 @@ public class ScalarEvolution implements FunctionProcessor {
                     final boolean exitsOnFallthrough = jump.getSuccessor() instanceof CondJump next && next.isGoto()
                             && !bodySet.contains(next.getLabel());
 
-                    if (!jump.isGoto() && (isExit || exitsOnFallthrough)
-                            && evaluator.evaluate(jump.getGuard(), state) instanceof Condition guard
-                    ) {
+                    if (guard != null && (isExit || exitsOnFallthrough)) {
                         continueConditions.put(jump, isExit ? guard.negate() : guard);
                         knownExits.add(isExit ? jump : jump.getSuccessor()); // the exiting jump: this one, or the goto after it
                     }
+
+                    // Here the fallthrough continues on the path where the guard does not hold.
+                    if (guard != null) state = state.assuming(guard.negate());
                 }
-                if (event instanceof Return || event instanceof AbortIf) {
-                    leavesOtherwise = true;
+                if (event instanceof Return) {
+                    canLeaveViaReturn = true;
                 }
 
                 if (event == backJump) {
@@ -231,7 +253,7 @@ public class ScalarEvolution implements FunctionProcessor {
             if (exits.stream().allMatch(exit -> exit.terms().isEmpty())) continue; // no exit has an affine evolution
 
             // We know all ways to leave the loop if we know the condition of every exiting jump, and there is no other way out.
-            final boolean knowsAllExits = !leavesOtherwise && body.stream().allMatch(e -> !(e instanceof CondJump jump && !bodySet.contains(jump.getLabel())) || knownExits.contains(e));
+            final boolean knowsAllExits = !canLeaveViaReturn && body.stream().allMatch(e -> !(e instanceof CondJump jump && !bodySet.contains(jump.getLabel())) || knownExits.contains(e));
             final LoopCounter counter = new LoopCounter(exits, knowsAllExits);
 
             // To find the definitions that reach the loop from the outside, we temporarily insert events in front of the loop that read the registers of interest.
@@ -341,17 +363,36 @@ public class ScalarEvolution implements FunctionProcessor {
 
 
     /// Merges the states of two joining control-flow paths. `null` represents the state of an unreachable path.
-    private static Map<Register, Value> mergeStates(Map<Register, Value> first, Map<Register, Value> second) {
+    private static SimState mergeStates(SimState first, SimState second) {
         if (first == null || second == null) return first == null ? second : first;
 
-        first.keySet().retainAll(second.keySet());
-        first.replaceAll((reg, x) -> {
-            final Value y = second.get(reg);
-            return x.equals(y) ? x : x instanceof Affine a && y instanceof Affine b ? a.join(b) : null;
-        });
-        first.values().removeIf(Objects::isNull);
+        final List<Condition> onlyFirst = first.pathConditions().stream().filter(c -> !second.pathConditions().contains(c)).toList();
+        final List<Condition> onlySecond = second.pathConditions().stream().filter(c -> !first.pathConditions().contains(c)).toList();
+        // If the paths differ only in the outcome of one branch, `split` is the condition that holds on the first one.
+        final Condition split = (onlyFirst.size() == 1 && onlySecond.size() == 1 && onlyFirst.getFirst().negate().equals(onlySecond.getFirst())) ? onlyFirst.getFirst() : null;
+        final var mergedPathConditions = new ArrayList<>(first.pathConditions());
+        mergedPathConditions.retainAll(second.pathConditions());
 
-        return first;
+        final Map<Register, Value> remainingValues = first.registerValues();
+        remainingValues.keySet().retainAll(second.registerValues().keySet());
+        remainingValues.replaceAll((reg, x) -> {
+            final var y = second.registerValues().get(reg);
+
+            if (x.equals(y)) return x;
+            if (x instanceof Affine a && y instanceof Affine b) return a.join(b);
+            if (split == null) return null;
+            // Check for a 0/1 constant on one side and a condition on the other.
+            if (y instanceof Affine b && b.isConstant() && b.constant().compareTo(ONE) <= 0 && x instanceof Condition c) {
+                return b.constant().signum() == 0 ? Condition.combine(split, true, c) : Condition.combine(split.negate(), false, c);
+            }
+            if (x instanceof Affine a && a.isConstant() && a.constant().compareTo(ONE) <= 0 && y instanceof Condition c) {
+                return a.constant().signum() == 0 ? Condition.combine(split.negate(), true, c) : Condition.combine(split, false, c);
+            }
+            return null;
+        });
+        remainingValues.values().removeIf(Objects::isNull);
+
+        return new SimState(remainingValues, mergedPathConditions);
     }
 
 
@@ -827,7 +868,14 @@ public class ScalarEvolution implements FunctionProcessor {
                     ? limitRange.ub().add(maxSpace).compareTo(type.getMaximumValue(signed)) <= 0
                     : limitRange.lb().subtract(maxSpace).compareTo(type.getMinimumValue(signed)) >= 0;
 
-            return new IntRange(min, noOverflow ? max : null);
+            // A start or limit that only the type bounds gives no useful upper bound.
+            final var typeMin = type.getMinimumValue(signed);
+            final var typeMax = type.getMaximumValue(signed);
+            final boolean notTypeBounded = countsUp
+                    ? !startRange.lb().equals(typeMin) && !limitRange.ub().equals(typeMax)
+                    : !startRange.ub().equals(typeMax) && !limitRange.lb().equals(typeMin); // @Note(luca): I think this is a good thing to do... maybe for small types, but eh...
+
+            return new IntRange(min, noOverflow && notTypeBounded ? max : null);
         }
 
         /// The number of iterations from `start` to `limit` with `step`.
@@ -841,9 +889,9 @@ public class ScalarEvolution implements FunctionProcessor {
 
 
     /// The evolution of a term of an exit condition, or `null` if it has none (e.g. both sides change or the step is unknown).
-    private static ExitEvolution computeEvolution(Comparison cond, Map<Register, Value> finalState) {
-        final IntRange leftStep = computeStep(cond.left(), finalState);
-        final IntRange rightStep = computeStep(cond.right(), finalState);
+    private static ExitEvolution computeEvolution(Comparison cond, SimState finalState) {
+        final IntRange leftStep = computeStep(cond.left(), finalState.registerValues());
+        final IntRange rightStep = computeStep(cond.right(), finalState.registerValues());
         if (leftStep == null || rightStep == null) return null;
 
         final boolean leftEvolves = !(leftStep.lb().signum() == 0 && leftStep.ub().signum() == 0);
@@ -917,14 +965,14 @@ public class ScalarEvolution implements FunctionProcessor {
 
 
     /// Computes the range [min, max] of the amount by which the value changes per iteration, or `null` if it is not a constant range.
-    private static IntRange computeStep(Affine value, Map<Register, Value> finalState) {
+    private static IntRange computeStep(Affine value, Map<Register, Value> finalRegisterValues) {
         BigInteger min = ZERO;
         BigInteger max = ZERO;
 
         for (Map.Entry<Register, BigInteger> entry : value.coefficients().entrySet()) {
             final var reg = entry.getKey();
 
-            if (!(finalState.get(reg) instanceof Affine affine)) return null;
+            if (!(finalRegisterValues.get(reg) instanceof Affine affine)) return null;
             final Affine step = affine.sub(Affine.of(reg));
             if (!step.coefficients().isEmpty()) return null;
             final BigInteger stepMin = IntegerHelper.normalizeSigned(step.constant(), affine.type().getBitWidth());
